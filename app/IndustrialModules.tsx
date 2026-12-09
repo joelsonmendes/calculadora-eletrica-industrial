@@ -56,11 +56,11 @@ export const IDENTITY_INITIAL: IdentityInput = {
 
 const BREAKING_CAPACITIES = [3, 4.5, 6, 10, 15, 25, 36, 50, 70, 100, 150];
 
-const safe = (value: number, fallback = 0.000001) =>
-  Number.isFinite(value) && value > 0 ? value : fallback;
+const positive = (value: number) => Number.isFinite(value) && value > 0;
+const nonnegative = (value: number) => Number.isFinite(value) && value >= 0;
 
 const nextBreakingCapacity = (currentKa: number, margin = 1) =>
-  BREAKING_CAPACITIES.find((item) => item >= currentKa * margin) ?? BREAKING_CAPACITIES.at(-1)!;
+  positive(currentKa) ? (BREAKING_CAPACITIES.find((item) => item >= currentKa * margin) ?? NaN) : NaN;
 
 export type ShortPoint = {
   resistance: number;
@@ -87,67 +87,42 @@ export type ShortCircuitCalc = {
 };
 
 export function calculateShortCircuit(values: ShortCircuitInput): ShortCircuitCalc {
-  const voltage = safe(values.voltage);
-  const transformerVA = safe(values.transformerKva) * 1000;
-  const transformerNominalA = transformerVA / (Math.sqrt(3) * voltage);
-  const transformerZ = (voltage ** 2 / transformerVA) * (safe(values.impedancePercent) / 100);
-  const calculatedR = values.copperLossW > 0
-    ? values.copperLossW / (3 * transformerNominalA ** 2)
-    : 0;
-  const transformerR = Math.min(calculatedR, transformerZ);
-  const transformerX = Math.sqrt(Math.max(transformerZ ** 2 - transformerR ** 2, 0));
-  const rho1 = values.segment1Material === "copper" ? 0.01851 : 0.02941;
-  const rho2 = values.segment2Material === "copper" ? 0.01851 : 0.02941;
-  const segment1R =
-    (rho1 * Math.max(values.segment1Length, 0)) /
-    (safe(values.segment1Section) * safe(values.segment1Parallel, 1));
-  const segment2R =
-    (rho2 * Math.max(values.segment2Length, 0)) /
-    (safe(values.segment2Section) * safe(values.segment2Parallel, 1));
-  const segment1X =
-    (Math.max(values.reactanceMilliOhmPerM, 0) / 1000) * Math.max(values.segment1Length, 0);
-  const segment2X =
-    (Math.max(values.reactanceMilliOhmPerM, 0) / 1000) * Math.max(values.segment2Length, 0);
-
+  const voltage = values.voltage;
+  const transformerVA = values.transformerKva * 1000;
+  const valid = [voltage,transformerVA,values.impedancePercent,values.cmax,values.segment1Section,values.segment2Section].every(positive)
+    && [values.copperLossW,values.reactanceMilliOhmPerM,values.segment1Length,values.segment2Length].every(nonnegative)
+    && [values.segment1Parallel,values.segment2Parallel].every(n=>Number.isSafeInteger(n)&&n>=1)
+    && ["copper","aluminum"].includes(values.segment1Material)&&["copper","aluminum"].includes(values.segment2Material);
+  const invalidPoint = (): ShortPoint => ({resistance:NaN,reactance:NaN,impedance:NaN,nominalA:NaN,maximumA:NaN,minimumIcu:NaN,recommendedIcu:NaN});
+  const invalid = (): ShortCircuitCalc => ({transformerNominalA:NaN,transformerZ:NaN,transformerR:NaN,transformerX:NaN,segment1R:NaN,segment1X:NaN,segment2R:NaN,segment2X:NaN,point1:invalidPoint(),point2:invalidPoint(),point3:invalidPoint()});
+  if(!valid)return invalid();
+  const transformerNominalA=transformerVA/(Math.sqrt(3)*voltage);
+  const transformerZ=(voltage**2/transformerVA)*(values.impedancePercent/100);
+  const transformerR=values.copperLossW/(3*transformerNominalA**2);
+  if(!positive(transformerZ)||!nonnegative(transformerR)||transformerR>transformerZ)return invalid();
+  const transformerX=Math.sqrt((transformerZ-transformerR)*(transformerZ+transformerR));
+  const rho1=values.segment1Material==="copper"?0.01851:0.02941;
+  const rho2=values.segment2Material==="copper"?0.01851:0.02941;
+  const segment1R=rho1*values.segment1Length/(values.segment1Section*values.segment1Parallel);
+  const segment2R=rho2*values.segment2Length/(values.segment2Section*values.segment2Parallel);
+  // Input is equivalent reactance per phase for the actual parallel arrangement.
+  const segment1X=values.reactanceMilliOhmPerM/1000*values.segment1Length;
+  const segment2X=values.reactanceMilliOhmPerM/1000*values.segment2Length;
+  if(![transformerNominalA,transformerX,segment1R,segment2R,segment1X,segment2X].every(Number.isFinite))return invalid();
   const point = (resistance: number, reactance: number): ShortPoint => {
-    const impedance = Math.hypot(resistance, reactance);
-    const nominalA = voltage / (Math.sqrt(3) * safe(impedance));
-    const maximumA = Math.max(values.cmax, 0.1) * nominalA;
-    const ka = maximumA / 1000;
-    return {
-      resistance,
-      reactance,
-      impedance,
-      nominalA,
-      maximumA,
-      minimumIcu: nextBreakingCapacity(ka),
-      recommendedIcu: nextBreakingCapacity(ka, 1.2),
-    };
+    const impedance=Math.hypot(resistance,reactance);
+    const nominalA=voltage/(Math.sqrt(3)*impedance),maximumA=values.cmax*nominalA,ka=maximumA/1000;
+    if(!positive(impedance)||!positive(nominalA)||!positive(maximumA))return invalidPoint();
+    return {resistance,reactance,impedance,nominalA,maximumA,minimumIcu:nextBreakingCapacity(ka),recommendedIcu:nextBreakingCapacity(ka,1.2)};
   };
-
-  return {
-    transformerNominalA,
-    transformerZ,
-    transformerR,
-    transformerX,
-    segment1R,
-    segment1X,
-    segment2R,
-    segment2X,
-    point1: point(transformerR, transformerX),
-    point2: point(transformerR + segment1R, transformerX + segment1X),
-    point3: point(
-      transformerR + segment1R + segment2R,
-      transformerX + segment1X + segment2X,
-    ),
-  };
+  return {transformerNominalA,transformerZ,transformerR,transformerX,segment1R,segment1X,segment2R,segment2X,point1:point(transformerR,transformerX),point2:point(transformerR+segment1R,transformerX+segment1X),point3:point(transformerR+segment1R+segment2R,transformerX+segment1X+segment2X)};
 }
 
 const nf = (value: number, digits = 2) =>
-  new Intl.NumberFormat("pt-BR", {
+  !Number.isFinite(value) ? "—" : new Intl.NumberFormat("pt-BR", {
     minimumFractionDigits: digits,
     maximumFractionDigits: digits,
-  }).format(Number.isFinite(value) ? value : 0);
+  }).format(value);
 
 function NumberField({
   label,
@@ -175,8 +150,8 @@ function NumberField({
           inputMode="decimal"
           min={min}
           step={step}
-          value={value}
-          onChange={(event) => onChange(Number(event.target.value))}
+          value={Number.isFinite(value)?value:""}
+          onChange={(event) => onChange(event.target.value === "" ? NaN : Number(event.target.value))}
         />
         {unit && <span className="unit">{unit}</span>}
       </span>
@@ -226,8 +201,8 @@ function ShortResult({
       <dl>
         <div><dt>Icc nominal</dt><dd>{nf(point.nominalA / 1000)} kA</dd></div>
         <div><dt>Impedância total</dt><dd>{nf(point.impedance * 1000, 3)} mΩ</dd></div>
-        <div><dt>Icu mínimo</dt><dd>{nf(point.minimumIcu, point.minimumIcu % 1 ? 1 : 0)} kA</dd></div>
-        <div><dt>Icu recomendado</dt><dd>{nf(point.recommendedIcu, point.recommendedIcu % 1 ? 1 : 0)} kA</dd></div>
+        <div><dt>Icu indicativo ≥ Icc</dt><dd>{nf(point.minimumIcu, point.minimumIcu % 1 ? 1 : 0)} kA</dd></div>
+        <div><dt>Icu indicativo +20% (didático)</dt><dd>{nf(point.recommendedIcu, point.recommendedIcu % 1 ? 1 : 0)} kA</dd></div>
       </dl>
     </article>
   );
@@ -253,7 +228,7 @@ export function ShortCircuitModule({
           <h2>Curto-circuito em três pontos</h2>
           <p>Composição vetorial das impedâncias da fonte e dos dois alimentadores.</p>
         </div>
-        <span className="section-badge">IEC 60909</span>
+        <span className="section-badge">Modelo simplificado</span>
       </div>
 
       <div className="short-input-layout">
@@ -265,7 +240,7 @@ export function ShortCircuitModule({
             <NumberField label="Impedância" value={values.impedancePercent} onChange={(v) => update("impedancePercent", v)} unit="%" step="0.1" />
             <NumberField label="Perdas em carga Pcu" value={values.copperLossW} onChange={(v) => update("copperLossW", v)} unit="W" hint="0 = resistência do trafo desprezada" />
             <NumberField label="Fator de tensão cmax" value={values.cmax} onChange={(v) => update("cmax", v)} step="0.01" />
-            <NumberField label="Reatância dos cabos" value={values.reactanceMilliOhmPerM} onChange={(v) => update("reactanceMilliOhmPerM", v)} unit="mΩ/m" step="0.01" />
+            <NumberField label="Reatância equivalente por fase" hint="Informar valor equivalente de ambos os trechos, já considerando cabos em paralelo; se diferentes, utilizar estudo externo." value={values.reactanceMilliOhmPerM} onChange={(v) => update("reactanceMilliOhmPerM", v)} unit="mΩ/m" step="0.01" />
           </div>
           <div className="formula-box compact-formula">
             <span>Impedância da fonte</span>
@@ -320,8 +295,8 @@ export function ShortCircuitModule({
       </div>
 
       <div className="inline-alert amber-alert short-warning">
-        <strong>Hipótese conservadora</strong>
-        <span>Sem Pcu, considera-se Rt ≈ 0 e Xt ≈ Zt. A rede de MT e contribuições de motores não estão incluídas; informe os dados reais para o estudo definitivo.</span>
+        <strong>Modelo simplificado — não é estudo IEC 60909 completo</strong>
+        <span>Sem Pcu, considera-se Rt ≈ 0 e Xt ≈ Zt. Não é necessariamente conservador. Rede de MT, contribuições de motores, fatores de correção e outras condições da IEC 60909-0:2026 não estão incluídos. Reatância de entrada equivalente por fase; dados inválidos mostram —; Icu fora da tabela não é selecionado.</span>
       </div>
     </section>
   );
@@ -389,7 +364,8 @@ function buildReportText(
   shortInput: ShortCircuitInput,
   short: ShortCircuitCalc,
 ) {
-  return `MEMÓRIA DE CÁLCULO — INSTALAÇÃO ELÉTRICA INDUSTRIAL
+  return `MEMÓRIA DE CÁLCULO DIDÁTICA — CEI-AUD-2026-12-09-01
+Não autoriza execução. Tabelas e seleção de componentes não homologadas; curto-circuito simplificado, não estudo IEC 60909 completo.
 
 Projeto: ${identity.projectName}
 Cliente: ${identity.client || "Não informado"}
@@ -491,11 +467,11 @@ export function ReportModule({
         </div>
       </div>
 
-      <article className="report-paper" id="memoria-calculo">
+      <article className="report-paper" id="memoria-calculo"><p style={{color:"#9a3412",fontWeight:700}}>CEI-AUD-2026-12-09-01 · Memória didática. Não autoriza execução. Tabelas e seleção de componentes não homologadas.</p>
         <header className="report-header">
           <div className="report-brand-mark">ϟ</div>
           <div><span>MEMÓRIA TÉCNICA</span><h1>Memória de cálculo elétrico industrial</h1><p>Motor · fator de potência · banco de capacitores · proteção · curto-circuito</p></div>
-          <aside><small>REVISÃO</small><strong>R00</strong></aside>
+          <aside><small>REVISÃO</small><strong>CEI-AUD-01</strong></aside>
         </header>
 
         <section className="report-identification">
@@ -540,7 +516,7 @@ export function ReportModule({
             <div><small>CABO PRELIMINAR</small><strong>{coreCalc.cable ? nf(coreCalc.cable.section, coreCalc.cable.section % 1 ? 1 : 0) : "—"} mm² Cu/PVC</strong><span>Iz corrigida: {nf(coreCalc.cableAmpacity)} A</span></div>
             <div><small>CONTATOR</small><strong>{coreCalc.contactor?.model ?? "Consultar"} · AC-6b</strong><span>Com resistores de pré-carga</span></div>
           </div>
-          <p className="report-equation-line">Iproj = {nf(coreCalc.designCurrent)} A ≤ In disjuntor = {nf(coreCalc.breaker, 0)} A ≤ Iz cabo = {nf(coreCalc.cableAmpacity)} A</p>
+          <p className="report-equation-line">Iproj = {nf(coreCalc.designCurrent)} A; In indicativo = {nf(coreCalc.breaker, 0)} A; Iz indicativa = {nf(coreCalc.cableAmpacity)} A. Conferir coordenação e catálogo.</p>
         </section>
 
         <section className="report-section page-break-avoid">
