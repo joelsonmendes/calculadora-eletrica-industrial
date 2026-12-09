@@ -84,13 +84,12 @@ const AC6B_CONTACTORS = [
 ] as const;
 
 const format = (value: number, digits = 2) =>
-  new Intl.NumberFormat("pt-BR", {
+  !Number.isFinite(value) ? "—" : new Intl.NumberFormat("pt-BR", {
     minimumFractionDigits: digits,
     maximumFractionDigits: digits,
-  }).format(Number.isFinite(value) ? value : 0);
+  }).format(value);
 
-const clamp = (value: number, min: number, max: number) =>
-  Math.min(Math.max(value, min), max);
+
 
 function Field({
   label,
@@ -118,11 +117,11 @@ function Field({
         <input
           type="number"
           inputMode="decimal"
-          value={value}
+          value={Number.isFinite(value)?value:""}
           step={step}
           min={min}
           max={max}
-          onChange={(event) => onChange(Number(event.target.value))}
+          onChange={(event) => onChange(event.target.value === "" ? NaN : Number(event.target.value))}
         />
         {unit && <span className="unit">{unit}</span>}
       </span>
@@ -182,6 +181,40 @@ function Icon({ name }: { name: IconName }) {
       {paths[name]}
     </svg>
   );
+}
+
+function calculateCore(values: ProjectState) {
+  const positive = (x: number) => Number.isFinite(x) && x > 0;
+  const unit = (x: number) => positive(x) && x <= 1;
+  const cv = positive(values.cv) ? values.cv : NaN;
+  const voltage = positive(values.voltage) ? values.voltage : NaN;
+  const fp = unit(values.powerFactor) ? values.powerFactor : NaN;
+  const efficiency = unit(values.efficiency) ? values.efficiency : NaN;
+  const target = unit(values.targetPowerFactor) ? values.targetPowerFactor : NaN;
+  const mechanicalW = cv * 735.5;
+  const absorbedW = mechanicalW / efficiency;
+  const apparentVA = absorbedW / fp;
+  const phi = Math.acos(fp);
+  const tanPhi = Math.sqrt((1-fp)*(1+fp))/fp;
+  const reactiveVar = absorbedW * tanPhi;
+  const currentA = apparentVA / (Math.sqrt(3)*voltage);
+  const lossesW = absorbedW - mechanicalW;
+  const targetTan = Math.sqrt((1-target)*(1+target))/target;
+  const requiredKvar = Math.max(0,absorbedW*(tanPhi-targetTan)/1000);
+  const selectedVar = Number.isFinite(values.selectedKvar)&&values.selectedKvar>=0?values.selectedKvar*1000:NaN;
+  const capacitorCurrent = selectedVar/(Math.sqrt(3)*voltage);
+  const remainingVar = reactiveVar-selectedVar;
+  const correctedVA = Math.hypot(absorbedW,remainingVar);
+  const correctedFp = correctedVA>0?absorbedW/correctedVA:NaN;
+  const correctedCurrent = correctedVA/(Math.sqrt(3)*voltage);
+  const designCurrent = Number.isFinite(values.designFactor)&&values.designFactor>=1?capacitorCurrent*values.designFactor:NaN;
+  const correction = unit(values.temperatureFactor)&&unit(values.groupingFactor)?values.temperatureFactor*values.groupingFactor:NaN;
+  const breaker = Number.isFinite(designCurrent)&&designCurrent>0?(BREAKERS.find(item=>item>=designCurrent)??NaN):NaN;
+  const cable = CABLE_TABLE.find(item=>item[values.installationMethod]*correction>=breaker);
+  const cableAmpacity = cable?cable[values.installationMethod]*correction:NaN;
+  // Model selection requires voltage, kvar, switching duty, inrush and catalog verification.
+  const contactor = AC6B_CONTACTORS.find(()=>false);
+  return {mechanicalW,absorbedW,apparentVA,phiDeg:phi*180/Math.PI,tanPhi,reactiveVar,currentA,lossesW,targetTan,requiredKvar,capacitorCurrent,remainingVar,correctedFp,correctedCurrent,designCurrent,breaker,cable,cableAmpacity,contactor};
 }
 
 export default function Home() {
@@ -246,59 +279,7 @@ export default function Home() {
   const update = (key: NumberKey, value: number) =>
     setValues((current) => ({ ...current, [key]: value }));
 
-  const calc = useMemo(() => {
-    const cv = Math.max(values.cv, 0);
-    const voltage = Math.max(values.voltage, 1);
-    const fp = clamp(values.powerFactor, 0.01, 1);
-    const efficiency = clamp(values.efficiency, 0.01, 1);
-    const target = clamp(values.targetPowerFactor, fp, 0.9999);
-    const mechanicalW = cv * 735.5;
-    const absorbedW = mechanicalW / efficiency;
-    const apparentVA = absorbedW / fp;
-    const phi = Math.acos(fp);
-    const tanPhi = Math.tan(phi);
-    const reactiveVar = absorbedW * tanPhi;
-    const currentA = absorbedW / (Math.sqrt(3) * voltage * fp);
-    const lossesW = absorbedW - mechanicalW;
-    const targetTan = Math.tan(Math.acos(target));
-    const requiredKvar = (absorbedW * (tanPhi - targetTan)) / 1000;
-    const selectedVar = Math.max(values.selectedKvar, 0) * 1000;
-    const capacitorCurrent = selectedVar / (Math.sqrt(3) * voltage);
-    const remainingVar = reactiveVar - selectedVar;
-    const correctedVA = Math.hypot(absorbedW, remainingVar);
-    const correctedFp = correctedVA > 0 ? absorbedW / correctedVA : 1;
-    const correctedCurrent = correctedVA / (Math.sqrt(3) * voltage);
-    const designCurrent = capacitorCurrent * Math.max(values.designFactor, 1);
-    const breaker = BREAKERS.find((item) => item >= designCurrent) ?? BREAKERS.at(-1)!;
-    const correction = Math.max(values.temperatureFactor, 0.1) * Math.max(values.groupingFactor, 0.1);
-    const cable = CABLE_TABLE.find(
-      (item) => item[values.installationMethod] * correction >= breaker,
-    );
-    const cableAmpacity = cable ? cable[values.installationMethod] * correction : 0;
-    const contactor = AC6B_CONTACTORS.find((item) => item.current >= capacitorCurrent);
-
-    return {
-      mechanicalW,
-      absorbedW,
-      apparentVA,
-      phiDeg: (phi * 180) / Math.PI,
-      tanPhi,
-      reactiveVar,
-      currentA,
-      lossesW,
-      targetTan,
-      requiredKvar: Math.max(requiredKvar, 0),
-      capacitorCurrent,
-      remainingVar,
-      correctedFp,
-      correctedCurrent,
-      designCurrent,
-      breaker,
-      cable,
-      cableAmpacity,
-      contactor,
-    };
-  }, [values]);
+  const calc = useMemo(() => calculateCore(values), [values]);
 
   const shortCalc = useMemo(() => calculateShortCircuit(shortValues), [shortValues]);
 
@@ -340,7 +321,10 @@ export default function Home() {
           </button>
         </div>
       </header>
-
+      <aside aria-label="Situação da auditoria técnica" style={{margin:"12px auto",padding:"12px 16px",border:"1px solid #36d4a0",borderRadius:12,background:"#102b2c",color:"#eff7ff",display:"flex",alignItems:"center",gap:12,maxWidth:1140}}>
+        <svg viewBox="0 0 48 48" width="36" height="36" fill="none" stroke="#36d4a0" strokeWidth="3" aria-hidden="true"><path d="M24 3 42 10v13c0 12-10 19-18 22C16 42 6 35 6 23V10Z"/><path d="m15 24 6 6 13-14"/></svg>
+        <div><strong style={{color:"#8df2ce"}}>SENAI HUB TECH TOOLS · CÁLCULOS TESTADOS</strong><br/><small>CEI-AUD-2026-12-09-01 · Motor, potências, FP e curto trifásico simplificado. Homologação integral pendente; sem liberação executiva.</small><br/><small><a style={{color:"#8df2ce"}} href="https://webstore.iec.ch/en/publication/68454" target="_blank" rel="noopener noreferrer">IEC 60909-0:2026 (referência para estudo completo)</a></small></div>
+      </aside>
       <section className="workspace">
         <aside className="sidebar">
           <div className="side-intro">
@@ -364,6 +348,7 @@ export default function Home() {
         </aside>
 
         <div className="main-panel">
+          <div className="inline-alert amber-alert"><strong>Uso educacional</strong><span>Campos inválidos exibem —. Modelo senoidal trifásico; tabelas de proteção não homologadas. Não utilizar para liberação de projeto.</span></div>
           {activeTab === "motor" && (
             <section className="calculator-section">
               <div className="section-heading">
@@ -416,7 +401,7 @@ export default function Home() {
                 <div className="input-card">
                   <div className="card-title"><span>Meta de correção</span><small>FP atual {format(values.powerFactor)}</small></div>
                   <div className="fields-grid">
-                    <Field label="FP desejado" value={values.targetPowerFactor} onChange={(v) => update("targetPowerFactor", v)} step="0.01" min={values.powerFactor} max={0.9999} />
+                    <Field label="FP desejado" value={values.targetPowerFactor} onChange={(v) => update("targetPowerFactor", v)} step="0.01" min={0.01} max={1} />
                     <Field label="Banco comercial" value={values.selectedKvar} onChange={(v) => update("selectedKvar", v)} step="0.5" min={0} unit="kvar" />
                   </div>
                   <Formula title="Potência capacitiva necessária">Qc = P × [tan(arccos FP₁) − tan(arccos FP₂)]</Formula>
@@ -437,6 +422,7 @@ export default function Home() {
                     <ResultCard label="Corrente da rede corrigida" value={format(calc.correctedCurrent)} unit="A" accent="green" />
                     <ResultCard label="Reativo remanescente" value={format(Math.abs(calc.remainingVar) / 1000)} unit={calc.remainingVar < 0 ? "kvar cap." : "kvar ind."} accent="neutral" />
                   </div>
+                  {calc.remainingVar < 0 && <div className="inline-alert red-alert"><strong>Sobrecompensação no modelo</strong><span>Banco maior que a demanda reativa indutiva. Não adotar esta configuração sem estudo e controle por estágios.</span></div>}
                   <div className="comparison-card">
                     <div className="comparison-head"><span>Antes</span><span>Depois</span></div>
                     <div className="compare-row"><span>Fator de potência</span><b>{format(values.powerFactor)}</b><i>→</i><strong>{format(calc.correctedFp, 3)}</strong></div>
@@ -485,8 +471,8 @@ export default function Home() {
                     <div className="coordination-line"><span>Iz cabo</span><b>{format(calc.cableAmpacity)} A</b></div>
                   </div>
                   <div className={`inline-alert ${calc.cableAmpacity >= calc.breaker ? "green-alert" : "red-alert"}`}>
-                    <strong>{calc.cableAmpacity >= calc.breaker ? "Coordenação térmica atendida" : "Coordenação não atendida"}</strong>
-                    <span>Verifique queda de tensão, curto-circuito, ambiente e agrupamento no projeto definitivo.</span>
+                    <strong>{calc.cableAmpacity >= calc.breaker && calc.breaker >= calc.designCurrent ? "Triagem térmica indicativa atendida" : "Triagem não atendida / não aplicável"}</strong>
+                    <span>Tabela didática não homologada. Verifique Ib ≤ In ≤ Iz, condição de atuação, queda de tensão, curto-circuito, harmônicas e catálogo antes de projetar.</span>
                   </div>
                 </div>
               </div>
