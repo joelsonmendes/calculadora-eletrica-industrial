@@ -1,4 +1,4 @@
-const CACHE = "calculadora-industrial-v1";
+const CACHE = "calculadora-industrial-aud-2026-12-09-01";
 const APP_SHELL = ["/", "/manifest.webmanifest", "/favicon.svg"];
 
 self.addEventListener("install", (event) => {
